@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>PersonaStudio 3D — Foto Real a Persona 3D Animada</title>
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Studio Panel -->
+    <aside class="panel panel-left scroller" aria-label="Panel de sujeto y acciones">
+      <header class="brand">
+        <div class="brand-mark" aria-hidden="true">3D</div>
+        <div>
+          <h1>PersonaStudio 3D</h1>
+          <p class="subtitle">Foto real → Persona 3D fotorrealista</p>
+        </div>
+      </header>
+
+      <!-- Mode Switch -->
+      <section class="card">
+        <div class="section-head">
+          <h2>1. Origen de la Persona</h2>
+        </div>
+        <div class="segmented" role="tablist" aria-label="Modo de origen">
+          <button type="button" class="seg-btn active" data-mode="photo" role="tab" aria-selected="true">
+            Tu Foto Real
+          </button>
+          <button type="button" class="seg-btn" data-mode="renderpeople" role="tab" aria-selected="false">
+            Renderpeople FBX
+          </button>
+        </div>
+
+        <!-- Photo Upload Panel -->
+        <div id="mode-photo" class="mode-pane">
+          <label class="dropzone" id="photo-dropzone" for="photo-input">
+            <input type="file" id="photo-input" accept="image/*" class="sr-only" />
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <span class="dropzone-title">Sube una foto de una persona</span>
+            <span class="dropzone-hint">Cuerpo completo o medio cuerpo (PNG/JPG/WebP)</span>
+          </label>
+
+          <div class="preview-row" id="photo-preview-row" hidden>
+            <canvas id="cutout-preview" width="96" height="128" aria-label="Vista previa del recorte"></canvas>
+            <div class="preview-meta">
+              <strong id="photo-filename">persona.jpg</strong>
+              <span id="photo-status" class="badge">Recorte automático listo</span>
+              <button type="button" class="btn-link" id="btn-demo-person">Usar foto de ejemplo</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <div class="control-row">
+              <label for="cutout-mode">Recorte de fondo</label>
+              <select id="cutout-mode">
+                <option value="auto" selected>Automático (bordes)</option>
+                <option value="alpha">Mantener PNG transparente</option>
+                <option value="chroma-green">Pantalla verde</option>
+                <option value="none">Sin recorte</option>
+              </select>
+            </div>
+            <div class="slider-row">
+              <div class="slider-label">
+                <label for="cutout-tolerance">Tolerancia de fondo</label>
+                <output id="cutout-tolerance-val" for="cutout-tolerance">36</output>
+              </div>
+              <input type="range" id="cutout-tolerance" min="5" max="110" value="36" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-label">
+                <label for="cutout-feather">Suavizado de borde</label>
+                <output id="cutout-feather-val" for="cutout-feather">3</output>
+              </div>
+              <input type="range" id="cutout-feather" min="0" max="10" value="3" />
+            </div>
+            <div class="slider-row">
+              <div class="slider-label">
+                <label for="body-depth">Volumen 3D corporal</label>
+                <output id="body-depth-val" for="body-depth">0.24</output>
+              </div>
+              <input type="range" id="body-depth" min="0.06" max="0.45" step="0.02" value="0.24" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Renderpeople FBX Panel -->
+        <div id="mode-renderpeople" class="mode-pane" hidden>
+          <p class="helper-text">
+            Carga tus FBX locales de Renderpeople con materiales PBR corregidos (gloss invertido a roughness, normal map, sheen de tela e iluminación HDRI).
+          </p>
+          <div class="rp-grid">
+            <button type="button" class="rp-card" data-rp="nathan">
+              <img src="/renderpeople/rp_nathan_animated_003_walking_FBX/rp_nathan_animated_003_walking_A.jpg" alt="Nathan caminando" />
+              <span><strong>Nathan</strong><small>Caminando</small></span>
+            </button>
+            <button type="button" class="rp-card" data-rp="manuel">
+              <img src="/renderpeople/rp_manuel_animated_001_dancing_FBX/rp_manuel_animated_001_dancing_A.jpg" alt="Manuel bailando" />
+              <span><strong>Manuel</strong><small>Bailando</small></span>
+            </button>
+            <button type="button" class="rp-card" data-rp="sophia">
+              <img src="/renderpeople/rp_sophia_animated_003_idling_FBX/rp_sophia_animated_003_idling_A.jpg" alt="Sophia quieta" />
+              <span><strong>Sophia</strong><small>Quieta (Idle)</small></span>
+            </button>
+          </div>
+          <label class="checkbox-row" for="rp-realism-toggle">
+            <input type="checkbox" id="rp-realism-toggle" checked />
+            <span>PBR Fotorrealista (desmarca para ver FBX crudo "falso")</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Actions Section -->
+      <section class="card" id="actions-card">
+        <div class="section-head">
+          <h2>2. Acción / Animación</h2>
+          <button type="button" class="btn-icon" id="btn-play-pause" title="Pausar / Reproducir" aria-label="Pausar o reproducir animación">
+            ⏸
+          </button>
+        </div>
+        <div class="action-grid" role="radiogroup" aria-label="Seleccionar acción">
+          <button type="button" class="action-btn active" data-action="idle">
+            <span class="act-icon" aria-hidden="true">🧍</span>
+            <span>Quieto / Respira</span>
+          </button>
+          <button type="button" class="action-btn" data-action="walk">
+            <span class="act-icon" aria-hidden="true">🚶</span>
+            <span>Caminando</span>
+          </button>
+          <button type="button" class="action-btn" data-action="dance">
+            <span class="act-icon" aria-hidden="true">💃</span>
+            <span>Bailando</span>
+          </button>
+          <button type="button" class="action-btn" data-action="wave">
+            <span class="act-icon" aria-hidden="true">👋</span>
+            <span>Saludando</span>
+          </button>
+          <button type="button" class="action-btn" data-action="present">
+            <span class="act-icon" aria-hidden="true">🗣️</span>
+            <span>Presentando</span>
+          </button>
+          <button type="button" class="action-btn" data-action="jog">
+            <span class="act-icon" aria-hidden="true">🏃</span>
+            <span>Trotando</span>
+          </button>
+        </div>
+
+        <div class="control-group">
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="anim-speed">Velocidad</label>
+              <output id="anim-speed-val" for="anim-speed">1.0x</output>
+            </div>
+            <input type="range" id="anim-speed" min="0.2" max="2.0" step="0.05" value="1.0" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="anim-intensity">Intensidad del movimiento</label>
+              <output id="anim-intensity-val" for="anim-intensity">100%</output>
+            </div>
+            <input type="range" id="anim-intensity" min="0.2" max="1.5" step="0.05" value="1.0" />
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Center 3D Viewport -->
+    <main class="viewport-wrap">
+      <canvas id="studio-canvas" aria-label="Visor 3D interactivo de persona animada"></canvas>
+
+      <!-- Top HUD -->
+      <div class="hud-top">
+        <div class="hud-pill" id="hud-status">
+          <span class="dot"></span>
+          <span id="hud-status-text">Listo — Arrastra una foto o prueba las acciones</span>
+        </div>
+        <div class="hud-actions">
+          <button type="button" class="hud-btn" id="btn-reset-cam" title="Centrar cámara">Centrar cámara</button>
+          <button type="button" class="hud-btn" id="btn-turntable" title="Rotación automática 360°">Girar 360°</button>
+          <button type="button" class="hud-btn" id="btn-wireframe" title="Ver malla 3D y huesos">Ver malla 3D</button>
+        </div>
+      </div>
+
+      <!-- Loading Overlay -->
+      <div class="loading-overlay" id="loading-overlay" hidden>
+        <div class="spinner" aria-hidden="true"></div>
+        <p id="loading-text">Procesando persona 3D…</p>
+      </div>
+
+      <!-- Bottom Export Bar -->
+      <div class="hud-bottom">
+        <button type="button" class="btn-primary" id="btn-export-png">
+          📸 Exportar PNG
+        </button>
+        <button type="button" class="btn-secondary" id="btn-export-png-alpha">
+          ✨ PNG Transparente
+        </button>
+        <button type="button" class="btn-accent" id="btn-record-video">
+          🎬 Grabar Video (WebM)
+        </button>
+        <span class="rec-indicator" id="rec-indicator" hidden>
+          <span class="rec-dot"></span>
+          <span id="rec-timer">00:00</span>
+        </span>
+      </div>
+    </main>
+
+    <!-- Right Lighting & Realism Panel -->
+    <aside class="panel panel-right scroller" aria-label="Panel de realismo, iluminación y fondo">
+      <section class="card">
+        <div class="section-head">
+          <h2>3. Realismo e Iluminación</h2>
+        </div>
+
+        <div class="control-group">
+          <div class="control-row">
+            <label for="env-preset">Entorno HDRI</label>
+            <select id="env-preset">
+              <option value="studio" selected>Estudio Fotográfico</option>
+              <option value="daylight">Luz Día Exterior</option>
+              <option value="sunset">Atardecer Dorado</option>
+              <option value="overcast">Nublado Suave</option>
+              <option value="night">Noche Urbana</option>
+            </select>
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="light-angle">Dirección de luz</label>
+              <output id="light-angle-val" for="light-angle">38°</output>
+            </div>
+            <input type="range" id="light-angle" min="0" max="360" value="38" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="light-elevation">Altura del sol / foco</label>
+              <output id="light-elevation-val" for="light-elevation">52°</output>
+            </div>
+            <input type="range" id="light-elevation" min="15" max="85" value="52" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="light-intensity">Intensidad luz clave</label>
+              <output id="light-intensity-val" for="light-intensity">1.4</output>
+            </div>
+            <input type="range" id="light-intensity" min="0.4" max="3.5" step="0.05" value="1.35" />
+          </div>
+
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="exposure">Exposición (ACES Filmic)</label>
+              <output id="exposure-val" for="exposure">0.92</output>
+            </div>
+            <input type="range" id="exposure" min="0.5" max="1.6" step="0.02" value="0.92" />
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>4. Materiales PBR y Sombras</h2>
+        </div>
+        <div class="control-group">
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="normal-strength">Relieve de tela / piel</label>
+              <output id="normal-strength-val" for="normal-strength">0.75</output>
+            </div>
+            <input type="range" id="normal-strength" min="0" max="2.0" step="0.05" value="0.75" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="sheen-strength">Suavidad textil (Sheen)</label>
+              <output id="sheen-strength-val" for="sheen-strength">0.12</output>
+            </div>
+            <input type="range" id="sheen-strength" min="0" max="0.6" step="0.02" value="0.12" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="roughness-bias">Mate vs Brilloso</label>
+              <output id="roughness-bias-val" for="roughness-bias">0.85</output>
+            </div>
+            <input type="range" id="roughness-bias" min="0.3" max="1.0" step="0.02" value="0.85" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="shadow-opacity">Sombra en el piso</label>
+              <output id="shadow-opacity-val" for="shadow-opacity">0.50</output>
+            </div>
+            <input type="range" id="shadow-opacity" min="0" max="0.85" step="0.05" value="0.50" />
+          </div>
+          <div class="slider-row">
+            <div class="slider-label">
+              <label for="rim-intensity">Luz de contorno (Rim)</label>
+              <output id="rim-intensity-val" for="rim-intensity">0.45</output>
+            </div>
+            <input type="range" id="rim-intensity" min="0" max="2.0" step="0.05" value="0.45" />
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>5. Fondo de Escena</h2>
+        </div>
+        <div class="control-group">
+          <div class="control-row">
+            <label for="bg-mode">Tipo de fondo</label>
+            <select id="bg-mode">
+              <option value="studio-dark" selected>Estudio Oscuro</option>
+              <option value="studio-light">Ciclorama Claro</option>
+              <option value="outdoor-sky">Cielo Exterior</option>
+              <option value="transparent">Transparente</option>
+              <option value="custom">Mi Foto de Fondo…</option>
+            </select>
+          </div>
+          <label class="btn-outline file-btn" for="bg-input">
+            <input type="file" id="bg-input" accept="image/*" class="sr-only" />
+            🖼️ Subir foto de fondo (render / lugar)
+          </label>
+          <button type="button" class="btn-link" id="btn-clear-bg" hidden>Quitar fondo personalizado</button>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
