@@ -74,7 +74,8 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x11151f);
 
 const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 100);
-camera.position.set(0, 1.12, 3.25);
+// Slight 3/4 hero angle so knee, elbow, and 3D depth articulation read clearly right away
+camera.position.set(0.82, 1.12, 3.15);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
@@ -655,7 +656,7 @@ btnClearBg.addEventListener('click', () => {
 
 // Viewport HUD buttons
 btnResetCam.addEventListener('click', () => {
-  camera.position.set(0, 1.12, 3.25);
+  camera.position.set(0.82, 1.12, 3.15);
   controls.target.set(0, 0.92, 0);
   controls.update();
 });

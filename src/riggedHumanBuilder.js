@@ -3,22 +3,23 @@ import * as THREE from 'three';
 const HUMAN_HEIGHT = 1.75; // meters
 
 /**
- * Builds a volumetric, double-sided 3D SkinnedMesh from processed photo textures & thickness field,
- * complete with a 15-bone human skeleton and smooth anatomical skinning weights.
+ * Builds a volumetric, solid 3D SkinnedMesh from processed photo textures & thickness field,
+ * complete with a 19-bone articulated human skeleton (clavicles, elbows, wrists, knees, ankles)
+ * and capsule-based anatomical skinning so limbs bend cleanly at real joints.
  */
 export function buildRiggedHumanFromPhoto(processed, options = {}) {
   const {
     bodyDepth = 0.24,
-    normalStrength = 0.85,
-    sheenStrength = 0.45,
-    roughnessBias = 0.78,
+    normalStrength = 0.75,
+    sheenStrength = 0.12,
+    roughnessBias = 0.85,
   } = options;
 
   const height = HUMAN_HEIGHT;
   const width = Math.max(0.45, Math.min(1.35, height * processed.aspect));
 
-  const segX = 56;
-  const segY = 96;
+  const segX = 64;
+  const segY = 104;
 
   const { geometry, bones } = createVolumetricSkinnedGeometry(
     processed,
@@ -56,7 +57,6 @@ export function buildRiggedHumanFromPhoto(processed, options = {}) {
   mesh.add(bones[0]); // root Hips bone
   mesh.bind(skeleton);
 
-  // Optional skeleton visualizer
   const skeletonHelper = new THREE.SkeletonHelper(mesh);
   skeletonHelper.visible = false;
 
@@ -65,10 +65,8 @@ export function buildRiggedHumanFromPhoto(processed, options = {}) {
   group.add(mesh);
   group.add(skeletonHelper);
 
-  // Store rest positions/rotations for clean animation blending
   const restPos = bones.map((b) => b.position.clone());
-
-  const animator = createProceduralAnimator(bones, restPos);
+  const animator = createArticulatedAnimator(bones, restPos);
 
   return {
     group,
@@ -88,23 +86,60 @@ export function buildRiggedHumanFromPhoto(processed, options = {}) {
   };
 }
 
+/**
+ * Estimates torso/arm/leg horizontal boundaries from the actual silhouette so joints
+ * match the uploaded person's real proportions instead of generic guesses.
+ */
+function analyzeSilhouetteProportions(alphaField, pw, ph) {
+  const rowBounds = (vNorm) => {
+    const y = Math.max(0, Math.min(ph - 1, Math.round((1 - vNorm) * (ph - 1))));
+    let minX = pw, maxX = 0;
+    for (let x = 0; x < pw; x++) {
+      if (alphaField[y * pw + x] > 0.4) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+      }
+    }
+    if (maxX <= minX) return { left: 0.3, right: 0.7, width: 0.4, center: 0.5 };
+    return {
+      left: minX / pw,
+      right: maxX / pw,
+      width: (maxX - minX) / pw,
+      center: (minX + maxX) / (2 * pw),
+    };
+  };
+
+  const shoulders = rowBounds(0.79);
+  const waist = rowBounds(0.58);
+  const hips = rowBounds(0.49);
+  const knees = rowBounds(0.26);
+
+  return {
+    shoulderHalfW: Math.max(0.16, Math.min(0.42, shoulders.width * 0.36)),
+    armSplitU: Math.max(0.18, Math.min(0.36, waist.width * 0.28)),
+    hipHalfW: Math.max(0.08, Math.min(0.24, hips.width * 0.23)),
+    kneeHalfW: Math.max(0.07, Math.min(0.22, knees.width * 0.22)),
+    centerU: (shoulders.center + hips.center) * 0.5,
+  };
+}
+
 function createVolumetricSkinnedGeometry(processed, width, height, segX, segY, bodyDepth) {
   const { width: pw, height: ph, alphaField, thicknessField } = processed;
+  const props = analyzeSilhouetteProportions(alphaField, pw, ph);
 
   const cols = segX + 1;
   const rows = segY + 1;
   const planeVerts = cols * rows;
-  const totalVerts = planeVerts * 2; // Front shell + Back shell
+  const totalVerts = planeVerts * 2;
 
   const positions = new Float32Array(totalVerts * 3);
   const colors = new Float32Array(totalVerts * 3);
   const uvs = new Float32Array(totalVerts * 2);
   const skinIndices = new Uint16Array(totalVerts * 4);
   const skinWeights = new Float32Array(totalVerts * 4);
+  const vertRegion = new Uint8Array(planeVerts); // 0=Torso/Head, 1=LArm, 2=RArm, 3=LLeg, 4=RLeg
 
-  // Build 15-bone human skeleton in bind pose
-  const bones = createHumanSkeleton(width, height);
-  // Precompute world-space rest positions of bones for skinning
+  const bones = createArticulatedSkeleton(width, height, props);
   bones[0].updateMatrixWorld(true);
   const boneWorldPos = bones.map((b) => {
     const v = new THREE.Vector3();
@@ -112,7 +147,6 @@ function createVolumetricSkinnedGeometry(processed, width, height, segX, segY, b
     return v;
   });
 
-  // Helper to sample alpha & thickness bilinearly
   const sampleField = (field, u, v) => {
     const px = Math.max(0, Math.min(pw - 1, u * (pw - 1)));
     const py = Math.max(0, Math.min(ph - 1, (1 - v) * (ph - 1)));
@@ -126,17 +160,15 @@ function createVolumetricSkinnedGeometry(processed, width, height, segX, segY, b
     return (v00 * (1 - fx) + v10 * fx) * (1 - fy) + (v01 * (1 - fx) + v11 * fx) * fy;
   };
 
-  // Fill vertices for Front (side=0) and Back (side=1)
   for (let iy = 0; iy < rows; iy++) {
-    const v = iy / segY; // 0 = feet, 1 = top of head
+    const v = iy / segY;
     const y = v * height;
 
-    // Anatomical depth profile: torso & head fuller, ankles slimmer
     const anatDepth =
-      v > 0.84 ? 0.88 :
-      v > 0.52 ? 1.0 :
+      v > 0.85 ? 0.86 :
+      v > 0.50 ? 1.0 :
       v > 0.25 ? 0.78 :
-      0.55;
+      0.56;
 
     for (let ix = 0; ix < cols; ix++) {
       const u = ix / segX;
@@ -144,10 +176,11 @@ function createVolumetricSkinnedGeometry(processed, width, height, segX, segY, b
       const thick = sampleField(thicknessField, u, v);
       const zHalf = thick * (bodyDepth * 0.5) * anatDepth;
 
-      const weights = computeAnatomicalWeights(x, y, width, height, boneWorldPos);
+      const weights = computeArticulatedWeights(x, y, u, v, width, height, props, boneWorldPos);
 
-      // Front vertex with subtle edge AO so silhouette curves naturally instead of glowing
+      // Front vertex with subtle edge AO
       const fi = iy * cols + ix;
+      vertRegion[fi] = weights.region;
       const frontAO = 0.84 + 0.16 * thick;
       positions[fi * 3] = x;
       positions[fi * 3 + 1] = y;
@@ -158,7 +191,7 @@ function createVolumetricSkinnedGeometry(processed, width, height, segX, segY, b
       uvs[fi * 2] = u;
       uvs[fi * 2 + 1] = v;
 
-      // Back vertex with deeper shadow shading for solid 3D volume
+      // Back vertex with deeper shading
       const bi = planeVerts + fi;
       const backAO = 0.64 + 0.14 * thick;
       positions[bi * 3] = x;
@@ -179,31 +212,51 @@ function createVolumetricSkinnedGeometry(processed, width, height, segX, segY, b
     }
   }
 
-  // Build triangles only for foreground quads (clean human silhouette!)
   const indices = [];
   const isCellSolid = new Uint8Array(segX * segY);
+
+  const regionsIncompatible = (rA, rB, vMid) => {
+    if (rA === rB) return false;
+    // Never connect Left Leg <-> Right Leg below pelvis
+    if ((rA === 3 && rB === 4) || (rA === 4 && rB === 3)) return vMid < 0.47;
+    // Never connect Arms <-> Legs (prevents hands stretching to thighs!)
+    if ((rA === 1 || rA === 2) && (rB === 3 || rB === 4)) return true;
+    if ((rB === 1 || rB === 2) && (rA === 3 || rA === 4)) return true;
+    // Never connect Arms <-> Torso below the armpit (v < 0.72)
+    if (((rA === 1 || rA === 2) && rB === 0) || ((rB === 1 || rB === 2) && rA === 0)) {
+      return vMid < 0.72;
+    }
+    return false;
+  };
 
   for (let iy = 0; iy < segY; iy++) {
     const v = (iy + 0.5) / segY;
     for (let ix = 0; ix < segX; ix++) {
       const u = (ix + 0.5) / segX;
-      // Prevent quads in the lower body from straddling the midline between left & right legs
-      const u0 = ix / segX;
-      const u1 = (ix + 1) / segX;
-      if (v < 0.44 && u0 < 0.5 && u1 > 0.5) continue;
+      const a00 = iy * cols + ix;
+      const a10 = a00 + 1;
+      const a01 = a00 + cols;
+      const a11 = a01 + 1;
+
+      // Skip any quad whose corners bridge incompatible body limbs (prevents tearing!)
+      const regs = [vertRegion[a00], vertRegion[a10], vertRegion[a01], vertRegion[a11]];
+      let bridgesLimbs = false;
+      for (let i = 0; i < 4 && !bridgesLimbs; i++) {
+        for (let j = i + 1; j < 4; j++) {
+          if (regionsIncompatible(regs[i], regs[j], v)) {
+            bridgesLimbs = true;
+            break;
+          }
+        }
+      }
+      if (bridgesLimbs) continue;
 
       const a = sampleField(alphaField, u, v);
       if (a > 0.28) {
         isCellSolid[iy * segX + ix] = 1;
-        const a00 = iy * cols + ix;
-        const a10 = a00 + 1;
-        const a01 = a00 + cols;
-        const a11 = a01 + 1;
 
-        // Front face (CCW facing +Z)
         indices.push(a00, a10, a11, a00, a11, a01);
 
-        // Back face (CCW facing -Z)
         const b00 = planeVerts + a00;
         const b10 = planeVerts + a10;
         const b01 = planeVerts + a01;
@@ -213,7 +266,7 @@ function createVolumetricSkinnedGeometry(processed, width, height, segX, segY, b
     }
   }
 
-  // Stitch silhouette boundary edges between front and back shells so there are no open gaps from side angles
+  // Stitch silhouette & limb boundaries cleanly between front and back shells
   for (let iy = 0; iy < segY; iy++) {
     for (let ix = 0; ix < segX; ix++) {
       if (!isCellSolid[iy * segX + ix]) continue;
@@ -247,7 +300,15 @@ function createVolumetricSkinnedGeometry(processed, width, height, segX, segY, b
   return { geometry, bones };
 }
 
-function createHumanSkeleton(w, h) {
+/**
+ * 19-bone articulated humanoid rig:
+ * 0:Hips, 1:Spine, 2:Chest, 3:Neck, 4:Head
+ * 5:LClavicle, 6:LUpperArm, 7:LForearm, 8:LHand
+ * 9:RClavicle, 10:RUpperArm, 11:RForearm, 12:RHand
+ * 13:LThigh, 14:LShin, 15:LFoot
+ * 16:RThigh, 17:RShin, 18:RFoot
+ */
+function createArticulatedSkeleton(w, h, props) {
   const mk = (name, x, y, z = 0) => {
     const b = new THREE.Bone();
     b.name = name;
@@ -255,10 +316,14 @@ function createHumanSkeleton(w, h) {
     return b;
   };
 
-  const hips = mk('Hips', 0, h * 0.50);
-  const spine = mk('Spine', 0, h * 0.12);
-  const chest = mk('Chest', 0, h * 0.13);
-  const neck = mk('Neck', 0, h * 0.09);
+  const cx = (props.centerU - 0.5) * w;
+  const shX = props.shoulderHalfW * w;
+  const hipX = props.hipHalfW * w;
+
+  const hips = mk('Hips', cx, h * 0.49);
+  const spine = mk('Spine', 0, h * 0.11);
+  const chest = mk('Chest', 0, h * 0.15);
+  const neck = mk('Neck', 0, h * 0.08);
   const head = mk('Head', 0, h * 0.07);
 
   hips.add(spine);
@@ -266,27 +331,37 @@ function createHumanSkeleton(w, h) {
   chest.add(neck);
   neck.add(head);
 
-  // Arms attached to Chest
-  const lUpperArm = mk('LeftUpperArm', -w * 0.21, h * 0.03);
-  const lForearm = mk('LeftForearm', -w * 0.11, -h * 0.14);
-  chest.add(lUpperArm);
+  // Left Arm chain (Clavicle -> Shoulder -> Elbow -> Wrist)
+  const lClavicle = mk('LeftClavicle', -shX * 0.42, h * 0.04);
+  const lUpperArm = mk('LeftUpperArm', -shX * 0.58, -h * 0.01);
+  const lForearm = mk('LeftForearm', -shX * 0.14, -h * 0.14);
+  const lHand = mk('LeftHand', -shX * 0.06, -h * 0.13);
+  chest.add(lClavicle);
+  lClavicle.add(lUpperArm);
   lUpperArm.add(lForearm);
+  lForearm.add(lHand);
 
-  const rUpperArm = mk('RightUpperArm', w * 0.21, h * 0.03);
-  const rForearm = mk('RightForearm', w * 0.11, -h * 0.14);
-  chest.add(rUpperArm);
+  // Right Arm chain
+  const rClavicle = mk('RightClavicle', shX * 0.42, h * 0.04);
+  const rUpperArm = mk('RightUpperArm', shX * 0.58, -h * 0.01);
+  const rForearm = mk('RightForearm', shX * 0.14, -h * 0.14);
+  const rHand = mk('RightHand', shX * 0.06, -h * 0.13);
+  chest.add(rClavicle);
+  rClavicle.add(rUpperArm);
   rUpperArm.add(rForearm);
+  rForearm.add(rHand);
 
-  // Legs attached to Hips
-  const lThigh = mk('LeftThigh', -w * 0.13, -h * 0.02);
-  const lShin = mk('LeftShin', -w * 0.01, -h * 0.23);
+  // Left Leg chain (Hip -> Knee -> Ankle)
+  const lThigh = mk('LeftThigh', -hipX, -h * 0.02);
+  const lShin = mk('LeftShin', 0, -h * 0.22);
   const lFoot = mk('LeftFoot', 0, -h * 0.20);
   hips.add(lThigh);
   lThigh.add(lShin);
   lShin.add(lFoot);
 
-  const rThigh = mk('RightThigh', w * 0.13, -h * 0.02);
-  const rShin = mk('RightShin', w * 0.01, -h * 0.23);
+  // Right Leg chain
+  const rThigh = mk('RightThigh', hipX, -h * 0.02);
+  const rShin = mk('RightShin', 0, -h * 0.22);
   const rFoot = mk('RightFoot', 0, -h * 0.20);
   hips.add(rThigh);
   rThigh.add(rShin);
@@ -298,84 +373,94 @@ function createHumanSkeleton(w, h) {
     chest,      // 2
     neck,       // 3
     head,       // 4
-    lUpperArm,  // 5
-    lForearm,   // 6
-    rUpperArm,  // 7
-    rForearm,   // 8
-    lThigh,     // 9
-    lShin,      // 10
-    lFoot,      // 11
-    rThigh,     // 12
-    rShin,      // 13
-    rFoot,      // 14
+    lClavicle,  // 5
+    lUpperArm,  // 6
+    lForearm,   // 7
+    lHand,      // 8
+    rClavicle,  // 9
+    rUpperArm,  // 10
+    rForearm,   // 11
+    rHand,      // 12
+    lThigh,     // 13
+    lShin,      // 14
+    lFoot,      // 15
+    rThigh,     // 16
+    rShin,      // 17
+    rFoot,      // 18
   ];
 }
 
 /**
- * Region-aware smooth anatomical skin weights so limbs move cleanly without tearing across the midline.
+ * Crisp articulated joint weighting: rigid limb segments with localized smooth hinge zones
+ * at hips, knees, ankles, shoulders, elbows, and wrists.
  */
-function computeAnatomicalWeights(x, y, w, h, bp) {
-  const vn = y / h;
-  const xn = x / (w * 0.5); // -1..+1
-
+function computeArticulatedWeights(x, y, u, v, w, h, props, bp) {
   const candidates = [];
-
-  const add = (boneIdx, weight) => {
-    if (weight > 0.001) candidates.push([boneIdx, weight]);
+  const add = (idx, weight) => {
+    if (weight > 0.001) candidates.push([idx, weight]);
   };
 
-  if (vn < 0.49) {
-    // Lower body: separate Left (x < 0) and Right (x >= 0) legs cleanly
-    const isLeft = x < 0;
-    const thighIdx = isLeft ? 9 : 12;
-    const shinIdx = isLeft ? 10 : 13;
-    const footIdx = isLeft ? 11 : 14;
+  const dxU = u - props.centerU;
+  const isLeft = dxU < 0;
+  const absDx = Math.abs(dxU);
+  const armThreshold = props.armSplitU;
+  let region = 0; // 0=Torso/Head, 1=LArm, 2=RArm, 3=LLeg, 4=RLeg
 
-    // Smooth blend near crotch/pelvis
-    const hipBlend = smoothstep(0.42, 0.50, vn);
-    const thighW = (1 - hipBlend) * smoothstep(0.20, 0.34, vn);
-    const shinW = (1 - smoothstep(0.24, 0.38, vn)) * smoothstep(0.05, 0.14, vn);
-    const footW = 1 - smoothstep(0.06, 0.15, vn);
+  // Outer arms/hands extend down to v~0.38 alongside the hips
+  const isArm = absDx > armThreshold && v >= 0.38 && v < 0.81;
 
-    add(0, hipBlend);
-    add(thighIdx, thighW);
-    add(shinIdx, shinW);
-    add(footIdx, footW);
-  } else if (vn > 0.82) {
-    // Neck & Head
-    const headW = smoothstep(0.84, 0.90, vn);
-    const neckW = (1 - headW) * smoothstep(0.80, 0.86, vn);
-    const chestW = 1 - smoothstep(0.81, 0.86, vn);
+  if (isArm) {
+    region = isLeft ? 1 : 2;
+    const clavIdx = isLeft ? 5 : 9;
+    const upperIdx = isLeft ? 6 : 10;
+    const foreIdx = isLeft ? 7 : 11;
+    const handIdx = isLeft ? 8 : 12;
+
+    const shoulderBlend = smoothstep(0.75, 0.81, v) * (1 - smoothstep(armThreshold, armThreshold + 0.09, absDx));
+    const aboveElbow = smoothstep(0.59, 0.65, v);
+    const aboveWrist = smoothstep(0.47, 0.52, v);
+
+    add(clavIdx, shoulderBlend);
+    add(upperIdx, (1 - shoulderBlend) * aboveElbow);
+    add(foreIdx, (1 - aboveElbow) * aboveWrist);
+    add(handIdx, 1 - aboveWrist);
+  } else if (v < 0.46) {
+    region = isLeft ? 3 : 4;
+    // Legs: crisp knee hinge around v=0.25 and ankle hinge around v=0.07
+    const thighIdx = isLeft ? 13 : 16;
+    const shinIdx = isLeft ? 14 : 17;
+    const footIdx = isLeft ? 15 : 18;
+
+    const hipZone = smoothstep(0.42, 0.47, v);
+    const aboveKnee = smoothstep(0.22, 0.29, v);
+    const aboveAnkle = smoothstep(0.05, 0.10, v);
+
+    add(0, hipZone);
+    add(thighIdx, (1 - hipZone) * aboveKnee);
+    add(shinIdx, (1 - aboveKnee) * aboveAnkle);
+    add(footIdx, 1 - aboveAnkle);
+  } else if (v > 0.83) {
+    region = 0;
+    // Neck & Head with crisp neck hinge at v=0.84..0.88
+    const headW = smoothstep(0.84, 0.88, v);
+    const neckW = (1 - headW) * smoothstep(0.81, 0.85, v);
+    const chestW = 1 - smoothstep(0.82, 0.85, v);
     add(4, headW);
     add(3, neckW);
     add(2, chestW);
   } else {
-    // Upper body: Torso vs Arms
-    const armMask = smoothstep(0.32, 0.56, Math.abs(xn)) * smoothstep(0.48, 0.56, vn);
-    const torsoMask = 1 - armMask;
-
-    // Torso vertical blend: Hips (0) -> Spine (1) -> Chest (2) -> Neck (3)
-    const wHips = Math.max(0, 1 - Math.abs(vn - 0.50) / 0.14) * torsoMask;
-    const wSpine = Math.max(0, 1 - Math.abs(vn - 0.62) / 0.15) * torsoMask;
-    const wChest = Math.max(0, 1 - Math.abs(vn - 0.75) / 0.14) * torsoMask;
-    const wNeck = smoothstep(0.78, 0.84, vn) * torsoMask;
-
+    region = 0;
+    // Torso: Pelvis -> Waist/Spine -> Ribcage/Chest -> Neck
+    const wHips = Math.max(0, 1 - Math.abs(v - 0.49) / 0.12);
+    const wSpine = Math.max(0, 1 - Math.abs(v - 0.60) / 0.13);
+    const wChest = Math.max(0, 1 - Math.abs(v - 0.74) / 0.14);
+    const wNeck = smoothstep(0.79, 0.84, v);
     add(0, wHips);
     add(1, wSpine);
     add(2, wChest);
     add(3, wNeck);
-
-    if (armMask > 0.001) {
-      const isLeft = x < 0;
-      const upperIdx = isLeft ? 5 : 7;
-      const foreIdx = isLeft ? 6 : 8;
-      const foreBlend = 1 - smoothstep(0.58, 0.70, vn);
-      add(upperIdx, armMask * (1 - foreBlend));
-      add(foreIdx, armMask * foreBlend);
-    }
   }
 
-  // Fallback to nearest bone if nothing matched
   if (candidates.length === 0) {
     let best = 0, bestD = Infinity;
     for (let i = 0; i < bp.length; i++) {
@@ -385,7 +470,6 @@ function computeAnatomicalWeights(x, y, w, h, bp) {
     candidates.push([best, 1]);
   }
 
-  // Sort top 4 and normalize
   candidates.sort((a, b) => b[1] - a[1]);
   const idx = [0, 0, 0, 0];
   const ww = [0, 0, 0, 0];
@@ -400,8 +484,7 @@ function computeAnatomicalWeights(x, y, w, h, bp) {
   } else {
     ww[0] = 1;
   }
-
-  return { idx, w: ww };
+  return { idx, w: ww, region };
 }
 
 function smoothstep(edge0, edge1, x) {
@@ -410,23 +493,21 @@ function smoothstep(edge0, edge1, x) {
 }
 
 /**
- * Physically-weighted procedural skeletal action engine with smooth pose crossfading.
+ * Natural human biomechanics animator driving all 19 joints (hips, spine, chest, neck, head,
+ * clavicles, shoulders, elbows, wrists, thighs, knees, ankles) with smooth action crossfades.
  */
-function createProceduralAnimator(bones, restPos) {
+function createArticulatedAnimator(bones, restPos) {
   let action = 'idle';
   let time = 0;
   let speed = 1.0;
   let intensity = 1.0;
   let playing = true;
 
-  // Current smoothed Euler targets per bone
   const currentRot = bones.map(() => new THREE.Euler(0, 0, 0));
   const currentHipOffset = new THREE.Vector3(0, 0, 0);
 
   return {
-    setAction(nextAction) {
-      action = nextAction;
-    },
+    setAction(nextAction) { action = nextAction; },
     setSpeed(s) { speed = s; },
     setIntensity(v) { intensity = v; },
     setPlaying(p) { playing = p; },
@@ -434,134 +515,188 @@ function createProceduralAnimator(bones, restPos) {
     getAction() { return action; },
 
     update(dt) {
-      if (playing) {
-        time += dt * speed;
-      }
+      if (playing) time += dt * speed;
 
       const t = time;
       const amp = intensity;
-      const targetRot = bones.map(() => new THREE.Euler(0, 0, 0));
-      const targetHip = new THREE.Vector3(0, 0, 0);
+      const r = bones.map(() => new THREE.Euler(0, 0, 0));
+      const hip = new THREE.Vector3(0, 0, 0);
 
       if (action === 'idle') {
-        const breath = Math.sin(t * 1.9);
-        const sway = Math.sin(t * 0.85);
-        targetHip.set(sway * 0.018 * amp, breath * 0.008 * amp, 0);
-        targetRot[0].set(0, sway * 0.04 * amp, -sway * 0.015 * amp);
-        targetRot[1].set(breath * 0.025 * amp, -sway * 0.02 * amp, sway * 0.015 * amp);
-        targetRot[2].set(breath * 0.03 * amp, Math.sin(t * 0.5) * 0.04 * amp, 0);
-        targetRot[4].set(Math.sin(t * 0.7) * 0.04 * amp, Math.sin(t * 0.45) * 0.10 * amp, Math.sin(t * 0.6) * 0.03 * amp);
-        targetRot[5].set(0.03 * amp, 0, (0.04 + breath * 0.025) * amp);
-        targetRot[7].set(0.03 * amp, 0, (-0.04 - breath * 0.025) * amp);
+        // Natural contrapposto weight shift + breathing + relaxed bent elbows + head micro-look
+        const breath = Math.sin(t * 1.85);
+        const shift = Math.sin(t * 0.7);
+        hip.set(shift * 0.032 * amp, breath * 0.008 * amp, 0);
+        r[0].set(0, shift * 0.06 * amp, -shift * 0.045 * amp); // pelvis tilt
+        r[1].set(breath * 0.025 * amp, -shift * 0.04 * amp, shift * 0.035 * amp);
+        r[2].set(breath * 0.035 * amp, Math.sin(t * 0.45) * 0.05 * amp, shift * 0.02 * amp);
+        r[3].set(-breath * 0.02 * amp, Math.sin(t * 0.55) * 0.06 * amp, 0);
+        r[4].set(Math.sin(t * 0.75) * 0.05 * amp, Math.sin(t * 0.4) * 0.14 * amp, Math.sin(t * 0.6) * 0.04 * amp);
+
+        // Relaxed clavicles & slightly bent elbows (never straight Barbie arms!)
+        r[5].set(0, 0, breath * 0.03 * amp);
+        r[6].set(0.06 * amp, 0, (0.07 + breath * 0.02) * amp);
+        r[7].set(-0.22 * amp, 0, -0.05 * amp);
+        r[8].set(-0.08 * amp, 0, 0);
+
+        r[9].set(0, 0, -breath * 0.03 * amp);
+        r[10].set(0.06 * amp, 0, (-0.07 - breath * 0.02) * amp);
+        r[11].set(-0.22 * amp, 0, 0.05 * amp);
+        r[12].set(-0.08 * amp, 0, 0);
+
+        // Soft supporting knee bend on unloaded leg
+        r[13].set(-Math.max(0, shift) * 0.08 * amp, 0, shift * 0.03 * amp);
+        r[14].set(Math.max(0, shift) * 0.14 * amp, 0, 0);
+        r[16].set(-Math.max(0, -shift) * 0.08 * amp, 0, shift * 0.03 * amp);
+        r[17].set(Math.max(0, -shift) * 0.14 * amp, 0, 0);
       } else if (action === 'walk') {
-        const w = t * 5.2;
+        // Real human gait: pelvis drop + counter-rotation + 60deg swing knee flexion + bent elbows
+        const w = t * 5.0;
         const s = Math.sin(w);
         const c = Math.cos(w);
-        const bounce = Math.abs(Math.sin(w)) * 0.035 * amp;
+        const doubleBounce = Math.cos(w * 2) * 0.026 * amp;
 
-        targetHip.set(c * 0.025 * amp, bounce - 0.015 * amp, 0);
-        targetRot[0].set(0.04 * amp, s * 0.10 * amp, c * 0.035 * amp);
-        targetRot[1].set(0.03 * amp, -s * 0.08 * amp, -c * 0.025 * amp);
-        targetRot[2].set(0.02 * amp, -s * 0.09 * amp, 0);
-        targetRot[4].set(-0.03 * amp, s * 0.04 * amp, 0);
+        hip.set(c * 0.032 * amp, doubleBounce - 0.022 * amp, 0);
+        r[0].set(0.06 * amp, s * 0.15 * amp, c * 0.065 * amp);   // hip yaw & drop
+        r[1].set(0.04 * amp, -s * 0.12 * amp, -c * 0.05 * amp);  // spine counter-twist
+        r[2].set(0.03 * amp, -s * 0.14 * amp, -c * 0.03 * amp);  // chest counter-twist
+        r[3].set(-0.03 * amp, s * 0.06 * amp, 0);
+        r[4].set(-0.04 * amp, s * 0.07 * amp, -c * 0.02 * amp);
 
-        // Counter-swinging arms
-        targetRot[5].set(-s * 0.34 * amp, 0, 0.05 * amp);
-        targetRot[6].set(-Math.max(0, -s) * 0.25 * amp - 0.08 * amp, 0, 0);
-        targetRot[7].set(s * 0.34 * amp, 0, -0.05 * amp);
-        targetRot[8].set(-Math.max(0, s) * 0.25 * amp - 0.08 * amp, 0, 0);
+        // Counter-swinging arms with real elbow flexion on forward swing
+        r[5].set(0, -s * 0.08 * amp, 0.03 * amp);
+        r[6].set(-s * 0.48 * amp, 0, 0.08 * amp);
+        r[7].set((-0.28 - Math.max(0, -s) * 0.52) * amp, 0, -0.06 * amp);
+        r[8].set(-0.10 * amp, 0, 0);
 
-        // Legs stride + knee bend
-        targetRot[9].set(s * 0.38 * amp, 0, 0);
-        targetRot[10].set(Math.max(0, -c) * 0.42 * amp, 0, 0);
-        targetRot[11].set(-s * 0.14 * amp, 0, 0);
+        r[9].set(0, s * 0.08 * amp, -0.03 * amp);
+        r[10].set(s * 0.48 * amp, 0, -0.08 * amp);
+        r[11].set((-0.28 - Math.max(0, s) * 0.52) * amp, 0, 0.06 * amp);
+        r[12].set(-0.10 * amp, 0, 0);
 
-        targetRot[12].set(-s * 0.38 * amp, 0, 0);
-        targetRot[13].set(Math.max(0, c) * 0.42 * amp, 0, 0);
-        targetRot[14].set(s * 0.14 * amp, 0, 0);
+        // Articulated legs: thigh swing, strong knee bend on lift, ankle dorsiflexion/push-off
+        const lKnee = Math.max(0, -c) * 0.92 + 0.08;
+        const rKnee = Math.max(0, c) * 0.92 + 0.08;
+
+        r[13].set((s * 0.52 - 0.08) * amp, 0, 0.02 * amp);
+        r[14].set(lKnee * amp, 0, 0);
+        r[15].set((-s * 0.25 - Math.max(0, -c) * 0.20) * amp, 0, 0);
+
+        r[16].set((-s * 0.52 - 0.08) * amp, 0, -0.02 * amp);
+        r[17].set(rKnee * amp, 0, 0);
+        r[18].set((s * 0.25 - Math.max(0, c) * 0.20) * amp, 0, 0);
       } else if (action === 'dance') {
-        const beat = t * 6.4;
-        const groove = Math.sin(beat);
+        // Energetic hip groove, ribcage isolation, bent elbows & wrist rhythm, knee bounce
+        const beat = t * 6.2;
+        const g = Math.sin(beat);
         const half = Math.sin(beat * 0.5);
-        const bounce = Math.abs(Math.cos(beat)) * 0.055 * amp;
+        const bounce = (0.5 - 0.5 * Math.cos(beat * 2)) * 0.065 * amp;
 
-        targetHip.set(half * 0.065 * amp, -bounce, 0);
-        targetRot[0].set(0.05 * amp, half * 0.22 * amp, half * 0.08 * amp);
-        targetRot[1].set(groove * 0.06 * amp, -half * 0.14 * amp, -half * 0.07 * amp);
-        targetRot[2].set(-groove * 0.05 * amp, half * 0.18 * amp, groove * 0.06 * amp);
-        targetRot[4].set(groove * 0.10 * amp, -half * 0.12 * amp, half * 0.08 * amp);
+        hip.set(half * 0.085 * amp, -bounce, 0);
+        r[0].set(0.06 * amp, half * 0.28 * amp, half * 0.12 * amp);
+        r[1].set(g * 0.08 * amp, -half * 0.18 * amp, -half * 0.10 * amp);
+        r[2].set(-g * 0.07 * amp, half * 0.24 * amp, g * 0.09 * amp);
+        r[4].set(g * 0.12 * amp, -half * 0.16 * amp, half * 0.10 * amp);
 
-        // Rhythmic arms
-        targetRot[5].set(-0.35 * amp + groove * 0.25 * amp, 0, (0.35 + half * 0.28) * amp);
-        targetRot[6].set(-0.45 * amp - groove * 0.22 * amp, 0, 0.18 * amp);
-        targetRot[7].set(-0.35 * amp - groove * 0.25 * amp, 0, (-0.35 + half * 0.28) * amp);
-        targetRot[8].set(-0.45 * amp + groove * 0.22 * amp, 0, -0.18 * amp);
+        // Articulated dancing arms (clavicle pop + elbow pump + wrist groove)
+        r[5].set(0, 0, (0.12 + g * 0.10) * amp);
+        r[6].set((-0.45 + g * 0.35) * amp, 0.15 * amp, (0.48 + half * 0.32) * amp);
+        r[7].set((-0.95 - g * 0.35) * amp, 0, -0.25 * amp);
+        r[8].set(g * 0.32 * amp, 0, half * 0.24 * amp);
 
-        // Knee bounce
-        targetRot[9].set(-bounce * 3.8, 0, half * 0.06 * amp);
-        targetRot[10].set(bounce * 6.8, 0, 0);
-        targetRot[12].set(-bounce * 3.8, 0, half * 0.06 * amp);
-        targetRot[13].set(bounce * 6.8, 0, 0);
+        r[9].set(0, 0, (-0.12 + g * 0.10) * amp);
+        r[10].set((-0.45 - g * 0.35) * amp, -0.15 * amp, (-0.48 + half * 0.32) * amp);
+        r[11].set((-0.95 + g * 0.35) * amp, 0, 0.25 * amp);
+        r[12].set(-g * 0.32 * amp, 0, half * 0.24 * amp);
+
+        // Alternating knee bounce & step-out
+        r[13].set((-0.22 - bounce * 4.5) * amp, -0.08 * amp, (0.06 + half * 0.10) * amp);
+        r[14].set((0.35 + bounce * 8.5) * amp, 0, 0);
+        r[15].set((-0.12 - bounce * 3.0) * amp, 0, 0);
+
+        r[16].set((-0.22 - bounce * 4.5) * amp, 0.08 * amp, (-0.06 + half * 0.10) * amp);
+        r[17].set((0.35 + bounce * 8.5) * amp, 0, 0);
+        r[18].set((-0.12 - bounce * 3.0) * amp, 0, 0);
       } else if (action === 'wave') {
-        const w = t * 5.8;
-        const sway = Math.sin(t * 1.4);
-        targetHip.set(sway * 0.02 * amp, Math.sin(t * 2.0) * 0.008 * amp, 0);
-        targetRot[1].set(0, -0.06 * amp, -0.05 * amp);
-        targetRot[2].set(-0.04 * amp, -0.08 * amp, -0.04 * amp);
-        targetRot[4].set(-0.04 * amp, 0.08 * amp, 0.06 * amp);
+        // Articulated friendly wave: clavicle lift, elbow bent cleanly, wrist wave, weight shift
+        const w = t * 6.0;
+        const sway = Math.sin(t * 1.3);
+        hip.set(-0.035 * amp + sway * 0.015 * amp, Math.sin(t * 2.0) * 0.008 * amp, 0);
+        r[0].set(0, -0.08 * amp, 0.05 * amp);
+        r[1].set(0, -0.06 * amp, -0.06 * amp);
+        r[2].set(-0.04 * amp, -0.10 * amp, -0.05 * amp);
+        r[4].set(-0.05 * amp, 0.12 * amp, 0.08 * amp);
 
-        // Left arm relaxed
-        targetRot[5].set(0.05 * amp, 0, 0.08 * amp);
-        // Right arm raised & waving
-        targetRot[7].set(-0.30 * amp, 0, (-0.95 + Math.sin(w) * 0.14) * amp);
-        targetRot[8].set(-0.20 * amp, 0, (-0.35 + Math.sin(w - 0.5) * 0.34) * amp);
+        // Left arm relaxed with hand near waist
+        r[6].set(0.10 * amp, 0, 0.22 * amp);
+        r[7].set(-0.48 * amp, 0, -0.28 * amp);
+
+        // Right arm raised + articulated elbow & wrist wave
+        r[9].set(0, 0, -0.22 * amp);
+        r[10].set(-0.45 * amp, 0, (-1.18 + Math.sin(w) * 0.08) * amp);
+        r[11].set(-0.45 * amp, 0, (-0.52 + Math.sin(w - 0.5) * 0.42) * amp);
+        r[12].set(0, 0, Math.sin(w - 1.0) * 0.35 * amp);
+
+        // Natural supporting stance
+        r[13].set(-0.08 * amp, 0, 0.04 * amp);
+        r[14].set(0.14 * amp, 0, 0);
       } else if (action === 'present') {
-        const g = Math.sin(t * 2.4);
-        const g2 = Math.cos(t * 1.7);
-        targetHip.set(g2 * 0.02 * amp, Math.sin(t * 1.8) * 0.008 * amp, 0);
-        targetRot[1].set(0.03 * amp, g2 * 0.08 * amp, 0);
-        targetRot[2].set(0.02 * amp, g2 * 0.10 * amp, g * 0.03 * amp);
-        targetRot[4].set(Math.sin(t * 2.1) * 0.06 * amp, g2 * 0.14 * amp, g * 0.04 * amp);
+        // Expressive architectural / business presenting with bent elbows and hand gestures
+        const g = Math.sin(t * 2.3);
+        const g2 = Math.cos(t * 1.5);
+        hip.set(g2 * 0.028 * amp, Math.sin(t * 1.8) * 0.008 * amp, 0);
+        r[0].set(0, g2 * 0.08 * amp, -g2 * 0.03 * amp);
+        r[1].set(0.03 * amp, g2 * 0.10 * amp, g2 * 0.03 * amp);
+        r[2].set(0.02 * amp, g2 * 0.14 * amp, g * 0.04 * amp);
+        r[4].set(Math.sin(t * 2.1) * 0.08 * amp, g2 * 0.18 * amp, g * 0.05 * amp);
 
-        // Conversational presenting gestures
-        targetRot[5].set((-0.28 + g * 0.16) * amp, 0, (0.18 + g2 * 0.12) * amp);
-        targetRot[6].set((-0.38 - g * 0.14) * amp, 0, 0.10 * amp);
-        targetRot[7].set((-0.32 - g * 0.18) * amp, 0, (-0.22 + g2 * 0.12) * amp);
-        targetRot[8].set((-0.42 + g * 0.16) * amp, 0, -0.10 * amp);
+        r[5].set(0, 0, 0.06 * amp);
+        r[6].set((-0.38 + g * 0.22) * amp, 0.12 * amp, (0.28 + g2 * 0.14) * amp);
+        r[7].set((-0.82 - g * 0.24) * amp, 0, -0.18 * amp);
+        r[8].set((0.18 + g * 0.22) * amp, 0, 0.15 * amp);
+
+        r[9].set(0, 0, -0.06 * amp);
+        r[10].set((-0.44 - g * 0.24) * amp, -0.12 * amp, (-0.30 + g2 * 0.14) * amp);
+        r[11].set((-0.88 + g * 0.24) * amp, 0, 0.18 * amp);
+        r[12].set((0.18 - g * 0.22) * amp, 0, -0.15 * amp);
+
+        r[13].set(-0.06 * amp, 0, 0.03 * amp);
+        r[14].set(0.10 * amp, 0, 0);
       } else if (action === 'jog') {
-        const w = t * 8.2;
+        // Athletic jog: forward lean, 85deg bent elbows pumping, high knee drive
+        const w = t * 8.0;
         const s = Math.sin(w);
         const c = Math.cos(w);
-        const bounce = Math.abs(Math.sin(w)) * 0.065 * amp;
+        const bounce = Math.abs(Math.sin(w)) * 0.075 * amp;
 
-        targetHip.set(c * 0.025 * amp, bounce - 0.02 * amp, 0);
-        targetRot[0].set(0.10 * amp, s * 0.14 * amp, c * 0.04 * amp);
-        targetRot[1].set(0.08 * amp, -s * 0.12 * amp, 0);
-        targetRot[2].set(0.06 * amp, -s * 0.14 * amp, 0);
-        targetRot[4].set(-0.12 * amp, 0, 0);
+        hip.set(c * 0.028 * amp, bounce - 0.03 * amp, 0);
+        r[0].set(0.14 * amp, s * 0.18 * amp, c * 0.06 * amp);
+        r[1].set(0.10 * amp, -s * 0.15 * amp, -c * 0.04 * amp);
+        r[2].set(0.08 * amp, -s * 0.18 * amp, 0);
+        r[4].set(-0.18 * amp, s * 0.06 * amp, 0);
 
-        // Bent pumping arms
-        targetRot[5].set(-s * 0.55 * amp, 0, 0.08 * amp);
-        targetRot[6].set(-0.65 * amp, 0, 0);
-        targetRot[7].set(s * 0.55 * amp, 0, -0.08 * amp);
-        targetRot[8].set(-0.65 * amp, 0, 0);
+        r[6].set(-s * 0.78 * amp, 0, 0.12 * amp);
+        r[7].set((-1.25 - Math.max(0, -s) * 0.30) * amp, 0, -0.10 * amp);
+        r[10].set(s * 0.78 * amp, 0, -0.12 * amp);
+        r[11].set((-1.25 - Math.max(0, s) * 0.30) * amp, 0, 0.10 * amp);
 
-        // Energetic legs
-        targetRot[9].set(s * 0.52 * amp, 0, 0);
-        targetRot[10].set(Math.max(0, -c) * 0.70 * amp + 0.12 * amp, 0, 0);
-        targetRot[12].set(-s * 0.52 * amp, 0, 0);
-        targetRot[13].set(Math.max(0, c) * 0.70 * amp + 0.12 * amp, 0, 0);
+        r[13].set((s * 0.72 - 0.18) * amp, 0, 0);
+        r[14].set((Math.max(0, -c) * 1.25 + 0.18) * amp, 0, 0);
+        r[15].set(-s * 0.30 * amp, 0, 0);
+
+        r[16].set((-s * 0.72 - 0.18) * amp, 0, 0);
+        r[17].set((Math.max(0, c) * 1.25 + 0.18) * amp, 0, 0);
+        r[18].set(s * 0.30 * amp, 0, 0);
       }
 
-      // Smooth exponential damping for natural crossfade between actions
-      const lerpFactor = 1 - Math.exp(-Math.min(dt, 0.1) * 10);
-      currentHipOffset.lerp(targetHip, lerpFactor);
+      const lerpFactor = 1 - Math.exp(-Math.min(dt, 0.1) * 11);
+      currentHipOffset.lerp(hip, lerpFactor);
       bones[0].position.copy(restPos[0]).add(currentHipOffset);
 
       for (let i = 0; i < bones.length; i++) {
-        currentRot[i].x += (targetRot[i].x - currentRot[i].x) * lerpFactor;
-        currentRot[i].y += (targetRot[i].y - currentRot[i].y) * lerpFactor;
-        currentRot[i].z += (targetRot[i].z - currentRot[i].z) * lerpFactor;
+        currentRot[i].x += (r[i].x - currentRot[i].x) * lerpFactor;
+        currentRot[i].y += (r[i].y - currentRot[i].y) * lerpFactor;
+        currentRot[i].z += (r[i].z - currentRot[i].z) * lerpFactor;
         bones[i].rotation.copy(currentRot[i]);
       }
     },
